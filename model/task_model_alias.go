@@ -7,10 +7,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 )
 
-// TaskAliasTarget is one mapping-derived alias after cross-channel aggregation.
+// TaskAliasTarget is a channel model alias after cross-channel aggregation.
 // Declared is empty when the same plugin resolves the alias to more than one
 // declared tail (display-only; pin is disabled).
 type TaskAliasTarget struct {
@@ -32,9 +33,8 @@ var (
 	taskAliasRebuildMu sync.Mutex
 )
 
-// ResolveTaskModelAlias returns the mapping-derived alias target for name
-// (exact or ASCII-folded). g is the caller's routing generation: a Number
-// mismatch or TTL expiry rebuilds the view against that generation.
+// ResolveTaskModelAlias returns the channel alias target for name (exact or
+// ASCII-folded), from model_mapping or a task plugin model list.
 func ResolveTaskModelAlias(g *jsplugin.RoutingGeneration, name string) (TaskAliasTarget, bool) {
 	if g == nil || name == "" {
 		return TaskAliasTarget{}, false
@@ -114,7 +114,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	}
 
 	var channels []Channel
-	err := DB.Select("id", "type", "models", "model_mapping").
+	err := DB.Select("id", "type", "models", "model_mapping", "setting").
 		Where("status = ?", common.ChannelStatusEnabled).
 		Find(&channels).Error
 	if err != nil {
@@ -125,14 +125,31 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	drafts := make(map[string]*taskAliasDraft)
 	for i := range channels {
 		channel := &channels[i]
+		addAlias := func(alias, declared, pluginKey string) {
+			fold := jsplugin.ASCIIFold(alias)
+			draft := drafts[fold]
+			if draft == nil {
+				draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
+				drafts[fold] = draft
+			}
+			draft.spellings = append(draft.spellings, alias)
+			declareds := draft.byPlugin[pluginKey]
+			if declareds == nil {
+				declareds = make(map[string]struct{})
+				draft.byPlugin[pluginKey] = declareds
+			}
+			declareds[declared] = struct{}{}
+		}
 		mappingJSON := channel.GetModelMapping()
 		if mappingJSON == "" || mappingJSON == "{}" {
+			modelMap := make(map[string]string)
+			addYWaveModelAliases(generation, channel, modelMap, addAlias)
 			continue
 		}
 		modelMap := make(map[string]string)
 		if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
 			common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
-			continue
+			modelMap = make(map[string]string)
 		}
 		inModels := make(map[string]struct{})
 		for _, modelName := range channel.GetModels() {
@@ -161,20 +178,9 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			if !ok {
 				continue
 			}
-			fold := jsplugin.ASCIIFold(alias)
-			draft := drafts[fold]
-			if draft == nil {
-				draft = &taskAliasDraft{byPlugin: make(map[string]map[string]struct{})}
-				drafts[fold] = draft
-			}
-			draft.spellings = append(draft.spellings, alias)
-			declareds := draft.byPlugin[plugin.Meta.Key]
-			if declareds == nil {
-				declareds = make(map[string]struct{})
-				draft.byPlugin[plugin.Meta.Key] = declareds
-			}
-			declareds[declared] = struct{}{}
+			addAlias(alias, declared, plugin.Meta.Key)
 		}
+		addYWaveModelAliases(generation, channel, modelMap, addAlias)
 	}
 
 	for _, draft := range drafts {
@@ -208,6 +214,32 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		}
 	}
 	return view
+}
+
+// addYWaveModelAliases binds the plugin's converted model-list names to its
+// single declared task model.
+func addYWaveModelAliases(generation *jsplugin.RoutingGeneration, channel *Channel, modelMap map[string]string, addAlias func(alias, declared, pluginKey string)) {
+	const pluginKey = "ywave"
+	if channel.Type != constant.ChannelTypeTaskPlugin || channel.GetSetting().TaskPluginKey != pluginKey {
+		return
+	}
+	plugin, ok := generation.Get(pluginKey)
+	if !ok || !plugin.Meta.HasTaskPart() || len(plugin.Meta.Models) != 1 {
+		return
+	}
+	route, ok := plugin.Meta.ModelListRoute()
+	if !ok || route.Converter != jsplugin.ProviderConverter {
+		return
+	}
+	for _, alias := range channel.GetModels() {
+		if alias == "" || modelMap[alias] != "" {
+			continue
+		}
+		if _, declared := generation.CanonicalModel(alias); declared {
+			continue
+		}
+		addAlias(alias, plugin.Meta.Models[0], plugin.Meta.Key)
+	}
 }
 
 // followChannelModelMapping walks one channel's mapping the same way

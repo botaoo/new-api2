@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai", "ywave"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -178,24 +178,28 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			plugin, registerErr := registry.RegisterFactory(source, jsplugin.Options{Key: key})
 			require.NoError(t, registerErr)
 
-			var responsesClaim jsplugin.ProtocolClaim
-			foundResponses := false
+			protocol, hooks := "openai_responses", []string{"decodeRequest", "renderEvents", "renderFinal"}
+			endpoint := "/v1/responses"
+			if key == "ywave" {
+				protocol, hooks, endpoint = "openai_video", []string{"decodeRequest", "render"}, "/v1/videos"
+			}
+			foundProtocol := false
 			for _, claim := range plugin.Meta.Protocols {
-				if claim.Name == "openai_responses" {
-					responsesClaim = claim
-					foundResponses = true
-					break
+				if claim.Name == protocol {
+					foundProtocol = true
+					if protocol == "openai_responses" {
+						assert.Equal(t, []string{"stream", "sync", "background"}, claim.Supports)
+					}
 				}
 			}
-			require.True(t, foundResponses, "openai_responses claim must be present")
-			assert.Equal(t, []string{"stream", "sync", "background"}, responsesClaim.Supports)
+			require.True(t, foundProtocol, protocol+" claim must be present")
 			for _, model := range plugin.Meta.Models {
-				binding, claimed := registry.Generation().LookupEndpoint("POST", "/v1/responses", model)
+				binding, claimed := registry.Generation().LookupEndpoint("POST", endpoint, model)
 				require.True(t, claimed, model)
 				assert.Same(t, plugin, binding.Plugin)
 			}
-			for _, hook := range []string{"decodeRequest", "renderEvents", "renderFinal"} {
-				callable, callableErr := plugin.Engine.HasCallablePath(t.Context(), "protocols", "openai_responses", hook)
+			for _, hook := range hooks {
+				callable, callableErr := plugin.Engine.HasCallablePath(t.Context(), "protocols", protocol, hook)
 				require.NoError(t, callableErr)
 				assert.True(t, callable, hook)
 			}
@@ -241,6 +245,9 @@ func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 	bodyOverrides := map[string]map[string]any{}
 	for _, key := range expectedKeys {
 		t.Run(key, func(t *testing.T) {
+			if key == "ywave" {
+				t.Skip("YWave claims openai_video and has dedicated protocol tests")
+			}
 			source, sourceErr := Source(key)
 			require.NoError(t, sourceErr)
 			registry := jsplugin.NewRegistry()

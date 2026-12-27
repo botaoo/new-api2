@@ -6,6 +6,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,6 +48,37 @@ func TestTaskPluginChannelSelectionFiltersBothCachePaths(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Contains(t, []string{"legacy-alpha", "legacy-beta"}, selected.Name)
+}
+
+func TestYWaveModelListLabelsResolveToItsDeclaredModel(t *testing.T) {
+	truncateTables(t)
+	const pluginKey = "ywave"
+	registerModelTestPlugin(t, `export const meta = {apiVersion: 1, key: "%KEY%", name: "Catalog alias", version: "1.0.0", author: {name: "Test"},
+  models: ["catalog-video"], fetchMode: "per_task", relay: [{incoming_path: "/v1/models", upstream_path: "/models", converter: "plugin"}]};
+export function buildSubmitRequest() { return {url: "https://vendor.example/videos"}; }
+export function parseSubmitResponse() { return {taskId: "task"}; }
+export function buildQueryRequest() { return {url: "https://vendor.example/videos/task"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+export function convertResponse(_ctx, response) { return {body: response.body}; }`, pluginKey)
+
+	alias := "Seedance 2.6 按秒 · 720P · 按秒"
+	setting := `{"task_plugin_key":"` + pluginKey + `"}`
+	channel := Channel{Id: 940001, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled,
+		Name: "catalog alias", Models: alias, Group: "default", Setting: &setting}
+	require.NoError(t, channel.Insert())
+	saved, err := GetChannelById(channel.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{alias}, saved.GetModels())
+	require.NoError(t, DB.Where("channel_id = ? AND model = ?", channel.Id, alias).Take(&Ability{}).Error)
+
+	view := buildTaskAliasView(jsplugin.DefaultRegistry.Generation())
+	previous := taskAliasViewPtr.Load()
+	taskAliasViewPtr.Store(view)
+	t.Cleanup(func() { taskAliasViewPtr.Store(previous) })
+	served, declared, ok := ResolveTaskPluginModel(jsplugin.DefaultRegistry.Generation(), alias, []string{"catalog-video"})
+	require.True(t, ok)
+	assert.Equal(t, alias, served)
+	assert.Equal(t, "catalog-video", declared)
 }
 
 func identityFilters(key string, channelTypes []int) []dto.ChannelFilter {
